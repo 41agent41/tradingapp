@@ -2084,6 +2084,84 @@ itself cannot save, see the "Origin ... is not allowed" row of
 **Done when:** `https://<domain>` loads and signs in, and a chart on it
 updates live.
 
+### 7.4 Receive TradingView alerts (optional)
+
+TradingView can send an alert to the app as a webhook, so a Pine strategy
+or a price alert drives a strategy run here
+([FEATURES.md § TradingView alerts](FEATURES.md#tradingview-alerts)).
+TradingView posts from the internet, only to port 443 (or 80), from four
+published addresses. This step gives it a second host name on the proxy
+that answers the alert path and nothing else, and only to those addresses.
+The rest of the app stays where step 7.2 put it.
+
+You need `<hook-domain>` (for example `tv-hook.example.com`), pointing at
+the address where the proxy is reachable from the internet, with your
+router forwarding port 443 (and 80, for the certificate) to
+`<proxy-address>`.
+
+**Where:** your computer, in a browser at `http://<proxy-address>:81`,
+then the app.
+
+**Before:** steps 7.2 and 7.3 are done, `TRUST_PROXY` holds
+`<proxy-address>`, and `nslookup <hook-domain>` from outside your network
+answers your public address.
+
+**Do:**
+1. **Hosts > Proxy Hosts > Add Proxy Host**: **Domain Names**
+   `<hook-domain>`, **Scheme** `http`, **Forward Hostname / IP**
+   `<app-address>`, **Forward Port** `3000`. Leave **Websockets Support**
+   off.
+2. On the **SSL** tab: request a certificate and tick **Force SSL**, as in
+   step 7.2.
+3. On the **Advanced** tab, paste this, with `<app-address>` filled in. It
+   replaces the host's default location, so every other path answers 404:
+
+   ```nginx
+   location / {
+       return 404;
+   }
+   location /api/webhooks/tradingview/ {
+       allow 52.89.214.238;
+       allow 34.212.75.30;
+       allow 54.218.53.128;
+       allow 52.32.178.7;
+       deny all;
+       client_max_body_size 16k;
+       proxy_set_header Host $host;
+       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+       proxy_set_header X-Forwarded-Proto $scheme;
+       proxy_pass http://<app-address>:3000;
+   }
+   ```
+
+   Save.
+4. In the app, **Settings > Strategies**: turn on **TradingView alerts**
+   (`TRADINGVIEW_WEBHOOKS_ENABLED`; it asks for the trading token and MFA
+   code when those are set). Leave **TradingView sender addresses** at its
+   default, TradingView's list. The backend checks the sender again
+   itself, reading it through `TRUST_PROXY`.
+5. On your TradingView account, turn on two-factor authentication.
+   TradingView sends webhooks only from accounts that have it.
+
+**Expected:** the proxy host is **Online** with a certificate, and the
+setting saves.
+
+**If it fails:**
+- *Saving the proxy host fails, or it goes **Offline**:* the Advanced text
+  has a typo. Nginx Proxy Manager shows the error under the host; compare
+  it with the block above.
+- *Alerts arrive at the app but are refused with "is not a TradingView
+  address":* the app sees the proxy's address, not TradingView's.
+  `TRUST_PROXY` must hold `<proxy-address>` exactly (step 7.3).
+
+**Done when:** from a computer outside your network,
+`curl -s -o /dev/null -w '%{http_code}\n' https://<hook-domain>/` prints
+`404`, and
+`curl -s -o /dev/null -w '%{http_code}\n' -X POST https://<hook-domain>/api/webhooks/tradingview/1`
+prints `403` (refused by the proxy, because you are not TradingView). Then
+make a source on the Systematic page and send a test alert
+([PAPER_TRADING.md § TradingView alerts on paper](PAPER_TRADING.md#tradingview-alerts-on-paper)).
+
 ---
 
 ## 8. Firewall
