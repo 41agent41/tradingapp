@@ -56,6 +56,7 @@ import {
   flattenSucceeded,
 } from '../services/flatten.js';
 import { PromotionService } from '../services/promotionService.js';
+import { isTradingViewRuleSet } from '../services/tradingviewAlerts.js';
 import type { PromotionStage } from '../services/promotionGate.js';
 
 const router = express.Router();
@@ -163,7 +164,10 @@ router.post('/definitions', async (req: Request, res: Response) => {
     // `{ engine: 'jesse', strategy: '<key|ClassName>', hyperparameters? }`,
     // which the broker service compiles (broker_service/jesse/adapter.py).
     const isJesse = String(rule_set.engine ?? '').toLowerCase() === 'jesse';
-    if (isJesse) {
+    if (isTradingViewRuleSet(rule_set)) {
+      // Signals come from TradingView alerts (routes/tradingview.ts); the
+      // rule-set carries only sizing and risk.
+    } else if (isJesse) {
       if (typeof rule_set.strategy !== 'string' || !rule_set.strategy.trim()) {
         return fail(res, 400, "a jesse rule_set needs a 'strategy' key or class name");
       }

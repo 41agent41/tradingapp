@@ -30,6 +30,7 @@ app in [OPERATIONS.md](OPERATIONS.md).
    - [Watchlist](#watchlist)
    - [Order management](#order-management)
    - [Systematic trading (auto-execution)](#systematic-trading-rule-driven-auto-execution)
+   - [TradingView alerts](#tradingview-alerts)
    - [Risk controls, kill switch & alerting](#risk-controls-kill-switch--alerting)
    - [Multi-broker: IB + MetaTrader + Alpaca + OANDA](#multi-broker-interactive-brokers-metatrader-mt5-alpaca-oanda)
    - [REST & WebSocket API](#rest--websocket-api)
@@ -814,6 +815,50 @@ automatically: paper-first, staged behind gates. See the
   limits in force, and its halt state. A deployed group shows as one strategy
   row with a leg per connection (`canary` / `staged` / `running`), each with
   its own native symbol and current stop.
+
+### TradingView alerts
+
+A TradingView alert can be a strategy's signal. On `/systematic`,
+**TradingView alerts** makes a *source*: a definition whose rule set is
+`{"engine": "tradingview"}` (with its sizing and risk), a webhook URL
+(`/api/webhooks/tradingview/<id>`) and a secret, shown once with the alert
+message to paste into TradingView. Setting it up: [INSTALL.md step
+7.4](INSTALL.md#74-receive-tradingview-alerts-optional) and
+[PAPER_TRADING.md](PAPER_TRADING.md#tradingview-alerts-on-paper).
+
+- **The message** is JSON: `secret`, `ticker` (`{{exchange}}:{{ticker}}`),
+  `signal` (`long`, `short` or `flat`, which is what
+  `{{strategy.market_position}}` gives), `price` (`{{close}}`), `time`
+  (`{{timenow}}`), and optionally `stop` and `comment`. `buy` and `sell`
+  are refused: `sell` could mean either closing a long or going short.
+- **Checks, in order:** the receiver is on (`TRADINGVIEW_WEBHOOKS_ENABLED`,
+  default off; otherwise 404), the source exists and is on, the sender is
+  one of TradingView's addresses (`TRADINGVIEW_WEBHOOK_IPS`, read through
+  `TRUST_PROXY`), the secret matches (only its SHA-256 is stored), the
+  message parses, and the ticker is the source's instrument. A refused
+  alert is logged, and stored at most once a minute per source.
+- **Then** the receiver answers `202` at once (TradingView gives up after
+  3 seconds) and the alert is applied afterwards, one at a time per source,
+  to every running run of the definition. Each run reads the venue
+  position and records the signal once per alert time, so a resent alert
+  is a duplicate. An alert older than `TRADINGVIEW_ALERT_MAX_AGE_SECONDS`
+  (default 60) is ignored.
+- **Orders:** a source records only until **Place orders** is turned on,
+  which needs the trading token and MFA like an order. Orders then go
+  through the execution engine exactly as a rule's signal does
+  (`SYSTEMATIC_EXECUTION_ENABLED`, the daily caps, loss and equity limits,
+  prop rules, the kill switch, no reversal). With the strategy runner off,
+  nothing would supervise the position, so alerts are recorded only.
+- **Supervision:** the runner's tick does not evaluate a TradingView run,
+  but still reads and reconciles its position and holds it to the kill
+  switch and the weekend rule.
+- **Promotion:** the app cannot backtest a TradingView definition, so it may
+  start on paper without a backtest and cannot pass the live gate.
+- **History:** every accepted alert is stored with what became of it on each
+  run (`tv_webhook_events`), and shown under the source's **Alerts**.
+
+TradingView's MCP server is not used: its terms forbid storing its data or
+feeding it into automated trading, and TradingView has no public data API.
 
 ### Risk controls, kill switch & alerting
 

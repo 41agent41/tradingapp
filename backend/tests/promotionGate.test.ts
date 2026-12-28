@@ -195,3 +195,18 @@ describe('isoDay', () => {
     expect(isoDay('2025-01-01T23:00:00Z')).toBe('2025-01-01');
   });
 });
+
+describe('TradingView definitions', () => {
+  const TV: DefinitionFacts = { ...DEF, holdout_start: null, rule_set: { engine: 'tradingview' } };
+
+  it('may go to paper without a backtest', () => {
+    const decision = evaluatePromotion(TV, 'paper', [], [], T, NOW);
+    expect(decision.allowed).toBe(true);
+  });
+
+  it('cannot pass the live gate', () => {
+    const decision = evaluatePromotion(TV, 'live', [backtest()], [], T, NOW);
+    expect(decision.allowed).toBe(false);
+    expect(decision.reasons.join(' ')).toMatch(/TradingView/);
+  });
+});

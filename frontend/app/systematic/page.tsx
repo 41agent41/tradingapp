@@ -7,6 +7,7 @@ import DefinitionsPanel from '../components/systematic/DefinitionsPanel';
 import RunsPanel from '../components/systematic/RunsPanel';
 import FleetPanel from '../components/systematic/FleetPanel';
 import RunDetail from '../components/systematic/RunDetail';
+import TradingViewPanel from '../components/systematic/TradingViewPanel';
 
 /**
  * Systematic trading monitor (A5 / Phase 4).
@@ -58,6 +59,8 @@ export default function SystematicPage() {
         </section>
 
         <StrategyBuilder onCreated={() => setDefNonce((n) => n + 1)} />
+
+        <TradingViewPanel onCreated={() => setDefNonce((n) => n + 1)} />
 
         <DefinitionsPanel
           refreshNonce={defNonce}

@@ -70,6 +70,7 @@ import { inWeekendWindow } from './propRules.js';
 import { dbService } from './database.js';
 import { MarketDataService } from './marketDataService.js';
 import { StrategyRepository, type ActiveRun, type StagingGroup } from './strategyRepository.js';
+import { isTradingViewRuleSet } from './tradingviewAlerts.js';
 import { ExecutionRepository } from './executionRepository.js';
 import { submitCreateOrder } from './orderService.js';
 import {
@@ -199,6 +200,16 @@ export interface StrategySignalRecord {
   exit: boolean;
   in_session: boolean;
   position_size: number;
+}
+
+/** What became of a signal handed to the runner from outside. */
+export interface ExternalSignalOutcome {
+  /** False when the same run already has a signal at this time. */
+  inserted: boolean;
+  signalId: number | null;
+  /** Null when nothing was sent to the engine: a duplicate, a
+   *  non-actionable signal, or a record-only source. */
+  execution: ExecutionResult | null;
 }
 
 /** Everything the runner needs from the outside world. Defaults wire to the
@@ -1457,6 +1468,21 @@ export class StrategyRunner {
       connectionLabelOrNull ??
       connectionLabel(connectionOf(run).broker, connectionOf(run).brokerAccount);
     try {
+      // A TradingView run's signals arrive by webhook (`applyExternalSignal`),
+      // so there is nothing to evaluate. The tick still supervises it: the
+      // position is read, reconciled and held to the kill switch and the
+      // weekend rule like any other run's.
+      if (isTradingViewRuleSet(run.rule_set)) {
+        const position = await this.deps.getPosition(run);
+        this.checkReconciliation(run, position, label);
+        await this.checkKillSwitch(run, position, label);
+        await this.checkWeekendHold(run, position, label);
+        this.runsEvaluated++;
+        this.recordConnectionSuccess(label);
+        await this.deps.markEvaluated(run.id, new Date(this.deps.now()).toISOString());
+        return;
+      }
+
       const bars = closedBars(
         (await this.deps.fetchHistory(run)) ?? [],
         run.timeframe,
@@ -1491,118 +1517,16 @@ export class StrategyRunner {
         return;
       }
 
-      const intent = normaliseSignal(result.signal);
-      const reason =
-        intent === 'long' || intent === 'short'
-          ? result.entry_reason || null
-          : intent === 'flat'
-            ? result.exit_reason || null
-            : null;
-
-      const { inserted, id } = await this.deps.insertSignal({
-        run_id: run.id,
-        bar_time: result.bar_time,
-        signal: result.signal,
-        reason,
-        entry: result.entry,
-        exit: result.exit,
-        in_session: result.in_session,
-        position_size: position.size,
+      await this.recordAndExecute(run, result, position, bars[bars.length - 1], {
+        execute: true,
+        // Once the signal is recorded the evaluation has succeeded: the
+        // connection is healthy even if placing the order then fails.
+        afterRecord: async () => {
+          this.runsEvaluated++;
+          this.recordConnectionSuccess(label);
+          await this.deps.markEvaluated(run.id, new Date(this.deps.now()).toISOString());
+        },
       });
-
-      this.runsEvaluated++;
-      this.recordConnectionSuccess(label);
-      await this.deps.markEvaluated(run.id, new Date(this.deps.now()).toISOString());
-
-      if (inserted) {
-        this.signalsRecorded++;
-
-        // A3 execution: only newly-recorded, actionable signals are
-        // considered. Everything else short-circuits inside the engine, gated
-        // and fail-closed; a per-signal failure is isolated like an eval error.
-        let execution: ExecutionResult | null = null;
-        // `normaliseSignal` owns the vocabulary in one place, so the runner
-        // and the engine cannot disagree about what counts as actionable —
-        // and pre-E1 `buy`/`sell` rows keep working.
-        const actionable = normaliseSignal(result.signal) !== null;
-        if (actionable && this.deps.executeSignal) {
-          try {
-            execution = await this.deps.executeSignal({
-              run,
-              signalId: id ?? null,
-              signal: result.signal,
-              barTime: result.bar_time,
-              position,
-              lastBar: bars[bars.length - 1],
-              // Carried straight through: the stop is resolved by the same
-              // rule engine, from the same bars, that produced the signal —
-              // recomputing it here would be a second implementation.
-              stopPrice: result.stop_price ?? null,
-              stopError: result.stop_error ?? null,
-              hasStopRule: result.has_stop_rule ?? false,
-            });
-            if (execution.placed) {
-              this.ordersPlaced++;
-              // Record the stop this entry went out with, so the gap detector
-              // has something to compare a later exit fill against (E-5). On
-              // an exit, clear it: the position it protected is gone.
-              if (this.deps.setCurrentStop) {
-                await this.deps
-                  .setCurrentStop(run.id, execution.stopLoss ?? null)
-                  .catch(() => undefined);
-              }
-              logger.info(
-                {
-                  run_id: run.id,
-                  symbol: run.symbol,
-                  action: execution.action,
-                  quantity: execution.quantity,
-                  order_audit_id: execution.orderAuditId,
-                },
-                'strategy order placed'
-              );
-            } else {
-              logger.info(
-                { run_id: run.id, symbol: run.symbol, reason: execution.reason },
-                'strategy signal not executed'
-              );
-            }
-          } catch (execErr) {
-            this.errors++;
-            const msg = execErr instanceof Error ? execErr.message : String(execErr);
-            this.lastError = msg;
-            execution = { placed: false, reason: `execution error: ${msg}` };
-            logger.error({ run_id: run.id, err: msg }, 'strategy order execution failed');
-          }
-        }
-
-        const payload = {
-          run_id: run.id,
-          symbol: run.symbol,
-          timeframe: run.timeframe,
-          bar_time: result.bar_time,
-          signal: result.signal,
-          reason,
-          entry: result.entry,
-          exit: result.exit,
-          in_session: result.in_session,
-          position_size: position.size,
-          acted: execution?.placed ?? false,
-          order_audit_id: execution?.placed ? execution.orderAuditId : null,
-          execution_reason: execution && !execution.placed ? execution.reason : null,
-        };
-        this.deps.emit(run.id, payload);
-        logger.info(
-          {
-            run_id: run.id,
-            symbol: run.symbol,
-            signal: result.signal,
-            bar_time: result.bar_time,
-            execution_reason: payload.execution_reason ?? undefined,
-          },
-          'strategy signal recorded'
-        );
-      }
     } catch (err) {
       this.errors++;
       this.lastError = err instanceof Error ? err.message : String(err);
@@ -1619,9 +1543,191 @@ export class StrategyRunner {
     }
   }
 
+  /**
+   * Act on a signal that came from outside the app: a TradingView alert
+   * (services/tradingviewAlerts.ts). It takes the same path as a signal the
+   * rule engine produced on a tick: the venue position is read, the signal is
+   * recorded once per `barTime` (a resent alert is a duplicate, not a second
+   * order), and, when `execute` is set, handed to the execution engine with
+   * every one of its gates. Throws when the position cannot be read, so the
+   * caller records the failure; never places an order in that case.
+   */
+  async applyExternalSignal(
+    run: ActiveRun,
+    input: {
+      signal: 'long' | 'short' | 'flat';
+      barTime: string;
+      price: number;
+      reason: string | null;
+      stopPrice: number | null;
+      execute: boolean;
+    }
+  ): Promise<ExternalSignalOutcome> {
+    const label = connectionLabel(connectionOf(run).broker, connectionOf(run).brokerAccount);
+    const position = await this.deps.getPosition(run);
+    this.checkReconciliation(run, position, label);
+    const entry = input.signal === 'long' || input.signal === 'short';
+    const result: EvaluateResult = {
+      signal: input.signal,
+      entry,
+      exit: input.signal === 'flat',
+      entry_reason: entry ? (input.reason ?? undefined) : undefined,
+      exit_reason: entry ? undefined : (input.reason ?? undefined),
+      in_session: true,
+      bar_time: input.barTime,
+      stop_price: input.stopPrice,
+      stop_error: null,
+      // An alert that carries a stop is held to it like a strategy that
+      // declares one; an alert without one places no stop.
+      has_stop_rule: input.stopPrice != null,
+    };
+    const ts = Date.parse(input.barTime);
+    const lastBar: RawBar = {
+      timestamp: Number.isFinite(ts) ? Math.floor(ts / 1000) : 0,
+      open: input.price,
+      high: input.price,
+      low: input.price,
+      close: input.price,
+      volume: 0,
+    };
+    return this.recordAndExecute(run, result, position, lastBar, { execute: input.execute });
+  }
+
+  /**
+   * Record a decision as a signal row and, when it is new and actionable, hand
+   * it to the execution engine. Shared by the tick (`evaluateRun`) and by
+   * signals from outside (`applyExternalSignal`), so both are deduplicated,
+   * gated, logged and broadcast the same way.
+   */
+  private async recordAndExecute(
+    run: ActiveRun,
+    result: EvaluateResult,
+    position: PositionState,
+    lastBar: RawBar,
+    opts: { execute: boolean; afterRecord?: () => Promise<void> }
+  ): Promise<ExternalSignalOutcome> {
+    const intent = normaliseSignal(result.signal);
+    const reason =
+      intent === 'long' || intent === 'short'
+        ? result.entry_reason || null
+        : intent === 'flat'
+          ? result.exit_reason || null
+          : null;
+
+    const { inserted, id } = await this.deps.insertSignal({
+      run_id: run.id,
+      bar_time: result.bar_time,
+      signal: result.signal,
+      reason,
+      entry: result.entry,
+      exit: result.exit,
+      in_session: result.in_session,
+      position_size: position.size,
+    });
+
+    if (opts.afterRecord) await opts.afterRecord();
+
+    if (!inserted) {
+      return { inserted: false, signalId: id ?? null, execution: null };
+    }
+    this.signalsRecorded++;
+
+    // A3 execution: only newly-recorded, actionable signals are
+    // considered. Everything else short-circuits inside the engine, gated
+    // and fail-closed; a per-signal failure is isolated like an eval error.
+    let execution: ExecutionResult | null = null;
+    // `normaliseSignal` owns the vocabulary in one place, so the runner
+    // and the engine cannot disagree about what counts as actionable —
+    // and pre-E1 `buy`/`sell` rows keep working.
+    const actionable = intent !== null;
+    if (actionable && opts.execute && this.deps.executeSignal) {
+      try {
+        execution = await this.deps.executeSignal({
+          run,
+          signalId: id ?? null,
+          signal: result.signal,
+          barTime: result.bar_time,
+          position,
+          lastBar,
+          // Carried straight through: the stop is resolved by the same
+          // rule engine, from the same bars, that produced the signal —
+          // recomputing it here would be a second implementation.
+          stopPrice: result.stop_price ?? null,
+          stopError: result.stop_error ?? null,
+          hasStopRule: result.has_stop_rule ?? false,
+        });
+        if (execution.placed) {
+          this.ordersPlaced++;
+          // Record the stop this entry went out with, so the gap detector
+          // has something to compare a later exit fill against (E-5). On
+          // an exit, clear it: the position it protected is gone.
+          if (this.deps.setCurrentStop) {
+            await this.deps
+              .setCurrentStop(run.id, execution.stopLoss ?? null)
+              .catch(() => undefined);
+          }
+          logger.info(
+            {
+              run_id: run.id,
+              symbol: run.symbol,
+              action: execution.action,
+              quantity: execution.quantity,
+              order_audit_id: execution.orderAuditId,
+            },
+            'strategy order placed'
+          );
+        } else {
+          logger.info(
+            { run_id: run.id, symbol: run.symbol, reason: execution.reason },
+            'strategy signal not executed'
+          );
+        }
+      } catch (execErr) {
+        this.errors++;
+        const msg = execErr instanceof Error ? execErr.message : String(execErr);
+        this.lastError = msg;
+        execution = { placed: false, reason: `execution error: ${msg}` };
+        logger.error({ run_id: run.id, err: msg }, 'strategy order execution failed');
+      }
+    }
+
+    const payload = {
+      run_id: run.id,
+      symbol: run.symbol,
+      timeframe: run.timeframe,
+      bar_time: result.bar_time,
+      signal: result.signal,
+      reason,
+      entry: result.entry,
+      exit: result.exit,
+      in_session: result.in_session,
+      position_size: position.size,
+      acted: execution?.placed ?? false,
+      order_audit_id: execution?.placed ? execution.orderAuditId : null,
+      execution_reason: execution && !execution.placed ? execution.reason : null,
+    };
+    this.deps.emit(run.id, payload);
+    logger.info(
+      {
+        run_id: run.id,
+        symbol: run.symbol,
+        signal: result.signal,
+        bar_time: result.bar_time,
+        execution_reason: payload.execution_reason ?? undefined,
+      },
+      'strategy signal recorded'
+    );
+    return { inserted: true, signalId: id ?? null, execution };
+  }
+
   // -------------------------------------------------------------------
   // Diagnostics
   // -------------------------------------------------------------------
+  /** Whether the runner is switched on (SYSTEMATIC_ENABLED). */
+  isEnabled(): boolean {
+    return this.enabled;
+  }
+
   status() {
     return {
       enabled: this.enabled,

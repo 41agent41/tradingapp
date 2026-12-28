@@ -915,6 +915,119 @@ secret: no bridge secret, token or password.
 
 ---
 
+## TradingView alerts on paper
+
+A separate track from the steps above: a TradingView alert, rather than the
+app's own rules, decides when to trade. It needs step 7.4 of
+[INSTALL.md](INSTALL.md#74-receive-tradingview-alerts-optional) done, and at
+least one paper connection (step 11).
+
+### T1. Make a source
+
+**Where:** the app, `/systematic`, **TradingView alerts**.
+
+**Before:** **TradingView alerts** is on in **Settings > Strategies**.
+
+**Do:** open **New source**. Name it, give the symbol as your broker names
+it (`EURUSD`), the broker, the chart timeframe, the security type (`CASH`
+for FX on MT5) and the size per order in the broker's units (`0.01` lots).
+Fill **TradingView ticker** only when TradingView's ticker differs from the
+broker's symbol by more than the exchange prefix (`OANDA:SPX500USD` for a
+broker's `US500`). Press **Create source and definition**.
+
+**Expected:** a box with the webhook URL and the alert message, shown once,
+and a new definition in the **Definitions** list.
+
+**If it fails:** *the URL starts with your LAN address:* you opened the app
+on the LAN. Use `https://<hook-domain>` with the same path instead.
+
+**Done when:** you have copied the URL (with `<hook-domain>` as its host)
+and the message somewhere safe for T3.
+
+### T2. Start a paper run
+
+**Where:** the app, `/systematic`, **Definitions**.
+
+**Before:** T1 is done.
+
+**Do:** press **Start run** on the new definition. TradingView definitions
+need no backtest for paper, and can never pass the live gate. To run it on
+both demo connections, deploy it as in step 16 instead.
+
+**Expected:** the run shows as `running`.
+
+**If it fails:** *the run is refused by the gate:* the definition was made
+some other way, without `"engine": "tradingview"` in its rule set. Make it
+from T1.
+
+**Done when:** the run is listed as `running`.
+
+### T3. Send a test alert, record only
+
+**Where:** the app shell, then the app.
+
+**Before:** T2 is done. The source's **Orders** reads **Record only**.
+
+**Do:** TradingView sends from its own four addresses, so to test from the
+shell add yours for a moment. In **Settings > Strategies**, append
+`,<admin-address>` to **TradingView sender addresses**. Then, from the
+admin computer, with `<source-id>` and `<secret>` from T1, through the
+app's own proxy host from step 7.2 (the alert host of step 7.4 would
+refuse you):
+
+```bash
+curl -s -X POST -H 'Content-Type: application/json' \
+  -d "{\"secret\":\"<secret>\",\"ticker\":\"FX:EURUSD\",\"signal\":\"long\",\"price\":1.09,\"time\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" \
+  https://<domain>/api/webhooks/tradingview/<source-id>
+```
+
+Then put **TradingView sender addresses** back to TradingView's list.
+
+**Expected:** `{"accepted":true,"event_id":...}`. Under the source's
+**Alerts**, the event is `applied` with "0 orders placed", and the run's
+signal feed shows a `long` signal.
+
+**If it fails:**
+- *`403`:* the sender address you added is not the one the app sees. The
+  alert's row under **Alerts** names the address it saw.
+- *`404`:* **TradingView alerts** is off, or the source is switched off.
+- *The event is `ignored`, "no running run":* T2 is not done.
+- *The event is `ignored`, "old":* the computer's clock is wrong by more
+  than **TradingView alert maximum age**.
+
+**Done when:** the signal shows on the run, with no order.
+
+### T4. Connect TradingView and place orders on paper
+
+**Where:** TradingView, then the app.
+
+**Before:** T3 passed. `SYSTEMATIC_ENABLED` and
+`SYSTEMATIC_EXECUTION_ENABLED` are on, as in step 20.
+
+**Do:**
+1. In TradingView, on a strategy's chart, create an alert on the strategy
+   with **Webhook URL** set to the URL from T1 (host `<hook-domain>`) and
+   the message from T1 pasted as the alert's message.
+2. In the app, set the source's **Orders** to **Place orders**. It asks
+   for the trading token and MFA code when those are set.
+
+**Expected:** each order the strategy makes shows under **Alerts** as
+`applied` with "1 order placed", and as a fill on the demo account.
+
+**If it fails:** the event's text says why the engine refused, with the
+same reasons as any strategy (a daily cap, the kill switch, an entry while a
+position is open).
+
+**Done when:** an entry and its exit have both filled on paper.
+
+Two things differ from the app's own rules. A Pine strategy that reverses
+in one order (long straight to short) sends `short` while the run is long,
+which is refused like any reversal (see below); have the strategy close
+first. And a stop reaches the broker only when the message carries one: add
+`"stop": <price>` to the message, from a plot or an input of the strategy.
+
+---
+
 ## Things worth knowing before you start
 
 - **Both accounts are `paper`.** Even with everything enabled, a live order

@@ -13,6 +13,7 @@
  * The thresholds are the same whatever the capital at risk.
  */
 import { type Fill, realisedPnl } from './realisedPnl.js';
+import { isTradingViewRuleSet } from './tradingviewAlerts.js';
 
 export type PromotionStage = 'paper' | 'live';
 
@@ -54,6 +55,8 @@ export interface DefinitionFacts {
   timeframe: string;
   /** First day of data the strategy was not designed on. */
   holdout_start: string | Date | null;
+  /** Read only to tell a TradingView definition, which cannot be backtested here. */
+  rule_set?: unknown;
 }
 
 /** One persisted backtest of a definition, reduced to what the gate reads. */
@@ -227,6 +230,21 @@ export function evaluatePromotion(
     backtests_checked: checked.map(({ row: _row, ...rest }) => rest),
     thresholds: t,
   };
+
+  // A TradingView definition's signals are decided in TradingView, so there
+  // are no rules here to backtest. Paper needs no evidence, as with the gate
+  // off; live needs evidence the app cannot produce, so it stays closed.
+  if (isTradingViewRuleSet(definition.rule_set)) {
+    if (stage === 'paper') {
+      decision.allowed = true;
+    } else {
+      decision.reasons.push(
+        'its signals come from TradingView alerts, which the app cannot backtest, ' +
+          'so it cannot pass the live gate; it trades on paper only'
+      );
+    }
+    return decision;
+  }
 
   if (stage === 'paper' && !t.enforcePaper) {
     decision.allowed = true;
