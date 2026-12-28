@@ -26,6 +26,7 @@
 
 // Every supported broker.
 import { BROKERS } from '../services/brokers.js';
+import { TRADINGVIEW_IPS, webhookIpList } from '../services/tradingviewAlerts.js';
 
 export type SettingType = 'boolean' | 'integer' | 'number' | 'string' | 'url' | 'enum' | 'json';
 
@@ -499,6 +500,42 @@ export const SETTINGS: readonly SettingDef[] = [
     stepUp: true,
     editable: true,
     help: 'off lets paper runs start without a qualifying backtest (smoke tests). Live is always gated.',
+  },
+  {
+    key: 'TRADINGVIEW_WEBHOOKS_ENABLED',
+    section: 'strategies',
+    label: 'TradingView alerts',
+    type: 'boolean',
+    default: 'false',
+    apply: 'immediate',
+    stepUp: true,
+    safer: 'off',
+    editable: true,
+    help: 'Accepts TradingView webhook alerts at /api/webhooks/tradingview/<source>. Off, the receiver answers 404 and records nothing. Each source on the Systematic page decides whether its alerts may place orders.',
+  },
+  {
+    key: 'TRADINGVIEW_WEBHOOK_IPS',
+    section: 'strategies',
+    label: 'TradingView sender addresses',
+    type: 'string',
+    default: TRADINGVIEW_IPS.join(','),
+    apply: 'immediate',
+    stepUp: true,
+    check: webhookIpList,
+    editable: true,
+    help: "Comma-separated addresses TradingView sends webhooks from, as TradingView publishes them. Alerts from any other address are refused. 'any' turns the check off, which is not advised. The address is read through TRUST_PROXY, so list your reverse proxy there.",
+  },
+  {
+    key: 'TRADINGVIEW_ALERT_MAX_AGE_SECONDS',
+    section: 'strategies',
+    label: 'TradingView alert maximum age',
+    type: 'integer',
+    default: '60',
+    min: 5,
+    max: 3600,
+    apply: 'immediate',
+    editable: true,
+    help: 'An alert whose time ({{timenow}}) is older than this is recorded but not acted on, so a delayed or replayed alert cannot trade on a stale price.',
   },
 
   // --- Schedulers and data -------------------------------------------------

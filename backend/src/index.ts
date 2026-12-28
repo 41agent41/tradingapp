@@ -13,6 +13,14 @@ import ordersRoutes from './routes/orders.js';
 import strategiesRoutes from './routes/strategies.js';
 import watchlistRoutes from './routes/watchlist.js';
 import priceAlertsRoutes from './routes/priceAlerts.js';
+import {
+  createTradingViewAdminRouter,
+  createTradingViewWebhookRouter,
+  WEBHOOK_BASE_PATH,
+} from './routes/tradingview.js';
+import { TradingViewRepository } from './services/tradingviewRepository.js';
+import { TradingViewProcessor } from './services/tradingviewProcessor.js';
+import { StrategyRepository } from './services/strategyRepository.js';
 import authRoutes from './routes/auth.js';
 import axios from 'axios';
 import { dbService } from './services/database.js';
@@ -47,6 +55,7 @@ import { registry } from './services/metrics.js';
 import { bodyErrors, jsonBody, metricsGuard } from './middleware/requestLimits.js';
 import { checkStartupConfig, heartbeatWarnings } from './services/startupChecks.js';
 import { configService } from './config/configService.js';
+import { readInt } from './config/read.js';
 import { startDefaultBrokerRefresh } from './services/brokerDefault.js';
 import { brokersFromHealth, defaultBrokerProblem } from './services/brokerStatus.js';
 import brokersRoutes from './routes/brokers.js';
@@ -158,6 +167,30 @@ app.use(startupGate.middleware());
 
 // Auth: a login session cookie (browser) or API_TOKEN (scripts). Open only in
 // development; startup checks refuse an unauthenticated production config.
+// TradingView webhook alerts cannot log in, so their receiver sits before
+// auth and is guarded by its own setting, the sender address and a per-source
+// secret (routes/tradingview.ts). Alerts are acted on after the answer.
+const tradingviewRepo = new TradingViewRepository(dbService);
+const strategyRepo = new StrategyRepository(dbService);
+const tradingviewProcessor = new TradingViewProcessor({
+  runsForDefinition: async (definitionId) =>
+    (await strategyRepo.listActiveRuns()).filter((r) => Number(r.definition_id) === definitionId),
+  applyExternalSignal: (run, input) => strategyRunner.applyExternalSignal(run, input),
+  finishEvent: (id, status, detail, outcome) =>
+    tradingviewRepo.finishEvent(id, status, detail, outcome),
+  maxAgeSeconds: () =>
+    readInt(configService.asEnv(), 'TRADINGVIEW_ALERT_MAX_AGE_SECONDS', 60, 5, 3600),
+  runnerEnabled: () => strategyRunner.isEnabled(),
+  now: () => Date.now(),
+});
+app.use(
+  WEBHOOK_BASE_PATH,
+  createTradingViewWebhookRouter({
+    repo: tradingviewRepo,
+    enqueue: (item) => void tradingviewProcessor.enqueue(item),
+  })
+);
+
 app.use(createAuthMiddleware());
 app.use('/api/auth', authRoutes);
 
@@ -291,6 +324,10 @@ app.use('/api/orders', ordersRoutes);
 app.use('/api/strategies', strategiesRoutes);
 app.use('/api/watchlist', watchlistRoutes);
 app.use('/api/alerts', priceAlertsRoutes);
+app.use(
+  '/api/tradingview',
+  createTradingViewAdminRouter({ repo: tradingviewRepo, strategies: strategyRepo })
+);
 app.use('/api/brokers', brokersRoutes);
 
 app.get('/', (_req, res) => {

@@ -1116,3 +1116,112 @@ describe('roundToIncrement', () => {
     expect(roundToIncrement(1.23456789, 1e-7)).toBe(1.2345679);
   });
 });
+
+describe('TradingView runs (signals from webhook alerts)', () => {
+  const tvRun = () => activeRun({ rule_set: { engine: 'tradingview' } });
+
+  it('supervises a TradingView run on the tick without evaluating rules', async () => {
+    const deps = makeDeps({ listActiveRuns: jest.fn().mockResolvedValue([tvRun()]) });
+    await makeRunner(deps).runOnce();
+    expect(deps.fetchHistory).not.toHaveBeenCalled();
+    expect(deps.evaluate).not.toHaveBeenCalled();
+    expect(deps.insertSignal).not.toHaveBeenCalled();
+    expect(deps.getPosition).toHaveBeenCalledTimes(1);
+    expect(deps.markEvaluated).toHaveBeenCalledTimes(1);
+  });
+
+  it('records an alert as a signal and hands it to the engine with its price and stop', async () => {
+    const executeSignal = jest.fn().mockResolvedValue({
+      placed: true,
+      orderAuditId: 77,
+      action: 'BUY',
+      quantity: 1,
+      stopLoss: 1.08,
+      ibBody: {},
+    });
+    const deps = makeDeps({
+      insertSignal: jest.fn().mockResolvedValue({ inserted: true, id: 5 }),
+      executeSignal,
+    });
+    const runner = makeRunner(deps);
+    const out = await runner.applyExternalSignal(tvRun(), {
+      signal: 'long',
+      barTime: '2026-01-10T00:00:00.000Z',
+      price: 1.09,
+      reason: 'TradingView alert',
+      stopPrice: 1.08,
+      execute: true,
+    });
+    expect(out).toEqual(
+      expect.objectContaining({ inserted: true, signalId: 5, execution: expect.anything() })
+    );
+    expect(deps.insertSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ signal: 'long', entry: true, exit: false, position_size: 0 })
+    );
+    const ctx = executeSignal.mock.calls[0][0];
+    expect(ctx.signalId).toBe(5);
+    expect(ctx.lastBar.close).toBe(1.09);
+    expect(ctx.stopPrice).toBe(1.08);
+    expect(ctx.hasStopRule).toBe(true);
+    expect(deps.setCurrentStop).toHaveBeenCalledWith(1, 1.08);
+    expect(deps.emit).toHaveBeenCalledWith(1, expect.objectContaining({ acted: true }));
+  });
+
+  it('records only, without calling the engine, when execute is false', async () => {
+    const executeSignal = jest.fn();
+    const deps = makeDeps({ executeSignal });
+    const out = await makeRunner(deps).applyExternalSignal(tvRun(), {
+      signal: 'flat',
+      barTime: '2026-01-10T00:00:00.000Z',
+      price: 1.09,
+      reason: null,
+      stopPrice: null,
+      execute: false,
+    });
+    expect(out.inserted).toBe(true);
+    expect(out.execution).toBeNull();
+    expect(executeSignal).not.toHaveBeenCalled();
+    expect(deps.insertSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ signal: 'flat', entry: false, exit: true })
+    );
+  });
+
+  it('does not act on a duplicate alert', async () => {
+    const executeSignal = jest.fn();
+    const deps = makeDeps({
+      insertSignal: jest.fn().mockResolvedValue({ inserted: false, id: null }),
+      executeSignal,
+    });
+    const out = await makeRunner(deps).applyExternalSignal(tvRun(), {
+      signal: 'long',
+      barTime: '2026-01-10T00:00:00.000Z',
+      price: 1.09,
+      reason: null,
+      stopPrice: null,
+      execute: true,
+    });
+    expect(out).toEqual({ inserted: false, signalId: null, execution: null });
+    expect(executeSignal).not.toHaveBeenCalled();
+    expect(deps.emit).not.toHaveBeenCalled();
+  });
+
+  it('throws, placing nothing, when the position cannot be read', async () => {
+    const executeSignal = jest.fn();
+    const deps = makeDeps({
+      getPosition: jest.fn().mockRejectedValue(new Error('venue down')),
+      executeSignal,
+    });
+    await expect(
+      makeRunner(deps).applyExternalSignal(tvRun(), {
+        signal: 'long',
+        barTime: '2026-01-10T00:00:00.000Z',
+        price: 1.09,
+        reason: null,
+        stopPrice: null,
+        execute: true,
+      })
+    ).rejects.toThrow('venue down');
+    expect(deps.insertSignal).not.toHaveBeenCalled();
+    expect(executeSignal).not.toHaveBeenCalled();
+  });
+});
